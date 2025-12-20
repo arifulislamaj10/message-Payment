@@ -3,8 +3,10 @@ const catchAsync = require('../utils/catchAsync');
 const { chatService } = require('../services');
 
 const createChat = catchAsync(async (req, res) => {
-  if (req.body.isGroupChat) {
+
+  if (req.body.isGroup) {
     // Create group chat
+  
     const chat = await chatService.createGroupChat(req.body, req.user.id);
     res.status(httpStatus.CREATED).send(chat);
   } else {

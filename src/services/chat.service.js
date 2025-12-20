@@ -11,22 +11,19 @@ const ApiError = require('../utils/ApiError');
 const getOneToOneChat = async (userId1, userId2) => {
   // Check if a chat already exists between these two users
   let chat = await Chat.findOne({
-    isGroupChat: false,
-    users: { $all: [userId1, userId2] },
-    isDeleted: false
-  }).populate('users', 'id firstName lastName email image isOnline');
+    isGroup: false,
+    participants: { $all: [userId1, userId2] },
+    participants: { $size: 2 }
+  }).populate('participants', 'id firstName lastName email image isOnline');
 
   if (!chat) {
-    // Create a new one-to-one chat
-    const users = [userId1, userId2];
-    chat = await Chat.create({
-      chatName: 'One-to-One Chat',
-      isGroupChat: false,
-      users,
-    });
+    // Create a new one-to-one chat using the model's static method
+    chat = await Chat.findOrCreateOneToOne(userId1, userId2);
   }
 
-  return chat.populate('latestMessage', 'id content sender createdAt messageType readBy');
+  await chat.populate('participants', 'id firstName lastName email image isOnline');
+  await chat.populate('lastMessage', 'id content sender createdAt messageType readBy');
+  return chat;
 };
 
 /**
@@ -36,10 +33,12 @@ const getOneToOneChat = async (userId1, userId2) => {
  * @returns {Promise<Chat>}
  */
 const createGroupChat = async (chatBody, adminId) => {
-  const { chatName, userIds } = chatBody;
+  const { groupName, participants: userIds, groupImage, isPrivate } = chatBody;
 
-  if (!chatName || !userIds) {
-    throw new ApiError(httpStatus.BAD_REQUEST, 'Chat name and user IDs are required for group chat');
+
+
+  if (!groupName || !userIds) {
+    throw new ApiError(httpStatus.BAD_REQUEST, 'Group name and participant IDs are required for group chat');
   }
 
   // Validate if users exist
@@ -48,16 +47,12 @@ const createGroupChat = async (chatBody, adminId) => {
     throw new ApiError(httpStatus.BAD_REQUEST, 'Some users do not exist');
   }
 
-  const chat = await Chat.create({
-    chatName,
-    isGroupChat: true,
-    users: [...userIds, adminId], // Include admin in the chat
-    groupAdmin: adminId,
-  });
+  const chat = await Chat.createGroup(groupName, adminId, userIds, { groupImage, isPrivate });
 
-  return chat.populate('users', 'id firstName lastName email image isOnline')
-    .populate('latestMessage', 'id content sender createdAt messageType readBy')
-    .populate('groupAdmin', 'id firstName lastName email image');
+  await chat.populate('participants', 'id firstName lastName email image isOnline');
+  await chat.populate('lastMessage', 'id content sender createdAt messageType readBy');
+  await chat.populate('creator', 'id firstName lastName email image');
+  return chat;
 };
 
 /**
@@ -73,24 +68,24 @@ const addUserToGroup = async (chatId, userId, adminId) => {
     throw new ApiError(httpStatus.NOT_FOUND, 'Chat not found');
   }
 
-  if (!chat.isGroupChat) {
+  if (!chat.isGroup) {
     throw new ApiError(httpStatus.BAD_REQUEST, 'Cannot add user to one-to-one chat');
   }
 
-  if (chat.groupAdmin.toString() !== adminId.toString()) {
+  if (!chat.admins.map(admin => admin.toString()).includes(adminId.toString())) {
     throw new ApiError(httpStatus.UNAUTHORIZED, 'Only admin can add users to group');
   }
 
   // Check if user already exists in chat
-  if (chat.users.includes(userId)) {
+  if (chat.participants.includes(userId)) {
     throw new ApiError(httpStatus.BAD_REQUEST, 'User already in chat');
   }
 
-  chat.users.push(userId);
-  await chat.save();
+  await chat.addParticipants([userId]);
 
-  return chat.populate('users', 'id firstName lastName email image isOnline')
-    .populate('latestMessage', 'id content sender createdAt messageType readBy');
+  await chat.populate('participants', 'id firstName lastName email image isOnline');
+  await chat.populate('lastMessage', 'id content sender createdAt messageType readBy');
+  return chat;
 };
 
 /**
@@ -106,20 +101,20 @@ const removeUserFromGroup = async (chatId, userIdToRemove, removerId) => {
     throw new ApiError(httpStatus.NOT_FOUND, 'Chat not found');
   }
 
-  if (!chat.isGroupChat) {
+  if (!chat.isGroup) {
     throw new ApiError(httpStatus.BAD_REQUEST, 'Cannot remove user from one-to-one chat');
   }
 
   // Only admin can remove users (or the user removing themselves?)
-  if (chat.groupAdmin.toString() !== removerId.toString()) {
+  if (!chat.admins.map(admin => admin.toString()).includes(removerId.toString())) {
     throw new ApiError(httpStatus.UNAUTHORIZED, 'Only admin can remove users from group');
   }
 
-  chat.users = chat.users.filter(user => user.toString() !== userIdToRemove.toString());
-  await chat.save();
+  await chat.removeParticipant(userIdToRemove);
 
-  return chat.populate('users', 'id firstName lastName email image isOnline')
-    .populate('latestMessage', 'id content sender createdAt messageType readBy');
+  await chat.populate('participants', 'id firstName lastName email image isOnline');
+  await chat.populate('lastMessage', 'id content sender createdAt messageType readBy');
+  return chat;
 };
 
 /**
@@ -129,13 +124,18 @@ const removeUserFromGroup = async (chatId, userIdToRemove, removerId) => {
  */
 const getUserChats = async (userId) => {
   const chats = await Chat.find({
-    users: userId,
-    isDeleted: false,
+    participants: userId,
   })
-    .populate('users', 'id firstName lastName email image isOnline')
-    .populate('groupAdmin', 'id firstName lastName email image')
-    .populate('latestMessage', 'id content sender createdAt messageType readBy')
+    .populate('participants', 'id firstName lastName email image isOnline')
+    .populate('lastMessage', 'id content sender createdAt messageType readBy')
     .sort({ updatedAt: -1 });
+
+  // Populate creator field separately to avoid strictPopulate issues
+  for (const chat of chats) {
+    if (chat.creator) {
+      await chat.populate('creator', 'id firstName lastName email image');
+    }
+  }
 
   return chats;
 };
@@ -146,13 +146,17 @@ const getUserChats = async (userId) => {
  * @returns {Promise<Chat>}
  */
 const getChatById = async (chatId) => {
-  const chat = await Chat.findById(chatId)
-    .populate('users', 'id firstName lastName email image isOnline')
-    .populate('groupAdmin', 'id firstName lastName email image')
-    .populate('latestMessage', 'id content sender createdAt messageType readBy');
+  let chat = await Chat.findById(chatId)
+    .populate('participants', 'id firstName lastName email image isOnline')
+    .populate('lastMessage', 'id content sender createdAt messageType readBy');
 
   if (!chat) {
     throw new ApiError(httpStatus.NOT_FOUND, 'Chat not found');
+  }
+
+  // Populate creator field separately to avoid strictPopulate issues
+  if (chat.creator) {
+    await chat.populate('creator', 'id firstName lastName email image');
   }
 
   return chat;
@@ -170,26 +174,41 @@ const leaveGroupChat = async (chatId, userId) => {
     throw new ApiError(httpStatus.NOT_FOUND, 'Chat not found');
   }
 
-  if (!chat.isGroupChat) {
+  if (!chat.isGroup) {
     throw new ApiError(httpStatus.BAD_REQUEST, 'Cannot leave one-to-one chat');
   }
 
-  chat.users = chat.users.filter(user => user.toString() !== userId.toString());
-  
-  // If the leaving user was the admin, assign a new admin or delete the chat
-  if (chat.groupAdmin.toString() === userId.toString()) {
-    if (chat.users.length > 0) {
-      chat.groupAdmin = chat.users[0]; // Assign first user as new admin
-    } else {
-      await Chat.findByIdAndUpdate(chatId, { isDeleted: true }); // Delete empty chat
+  // If the leaving user was an admin, remove them from admin list
+  if (chat.admins && chat.admins.map(admin => admin.toString()).includes(userId.toString())) {
+    if (chat.admins.length === 1 && chat.participants.length <= 2) {
+      // If this is the only admin and chat will be empty or just have one other person, delete the chat
+      await Chat.findByIdAndDelete(chatId);
       return null;
+    } else {
+      // Remove user from admin list
+      chat.admins = chat.admins.filter(admin => admin.toString() !== userId.toString());
+      // If no admins left, assign first participant as admin
+      if (chat.admins.length === 0 && chat.participants.length > 1) {
+        chat.admins = [chat.participants.find(p => p.toString() !== userId.toString())];
+      }
     }
   }
-  
+
+  // Remove user from participants
+  await chat.removeParticipant(userId);
+
+  // If only one participant left, delete the chat
+  if (chat.participants.length <= 1) {
+    await Chat.findByIdAndDelete(chatId);
+    return null;
+  }
+
+  // Save the updated chat
   await chat.save();
 
-  return chat.populate('users', 'id firstName lastName email image isOnline')
-    .populate('latestMessage', 'id content sender createdAt messageType readBy');
+  await chat.populate('participants', 'id firstName lastName email image isOnline');
+  await chat.populate('lastMessage', 'id content sender createdAt messageType readBy');
+  return chat;
 };
 
 /**
@@ -207,19 +226,19 @@ const deleteChat = async (chatId, deleterId) => {
 
   // For one-to-one chat, both users can delete
   // For group chat, only admin can delete
-  if (chat.isGroupChat && chat.groupAdmin.toString() !== deleterId.toString()) {
+  if (chat.isGroup && !chat.admins.map(admin => admin.toString()).includes(deleterId.toString())) {
     throw new ApiError(httpStatus.UNAUTHORIZED, 'Only admin can delete group chat');
-  } else if (!chat.isGroupChat) {
+  } else if (!chat.isGroup) {
     // For one-to-one chat, check if deleter is part of the chat
-    if (!chat.users.map(u => u.toString()).includes(deleterId.toString())) {
+    if (!chat.participants.map(u => u.toString()).includes(deleterId.toString())) {
       throw new ApiError(httpStatus.UNAUTHORIZED, 'You are not part of this chat');
     }
   }
 
-  await Chat.findByIdAndUpdate(chatId, { isDeleted: true });
-  
-  // Also mark all messages in the chat as deleted
-  await Message.updateMany({ chat: chatId }, { isDeleted: true });
+  await Chat.findByIdAndDelete(chatId);
+
+  // Also delete all messages in the chat
+  await Message.deleteMany({ conversation: chatId });
 
   return chat;
 };

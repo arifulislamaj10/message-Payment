@@ -1,148 +1,121 @@
 const mongoose = require('mongoose');
-const logger = require("../config/logger");
-const { Message, Chat, User } = require("../models");
-const socketAuth = require("../middlewares/socketAuth");
+const { Message, Chat } = require("../models");
 
-// Full Socket.IO setup for Real-time Messaging with Chat model
+// Full Socket.IO setup WITHOUT authentication - One-to-One Chat
 const socketIO = (io) => {
-
-  // Apply authentication middleware to all connections
-  io.use(socketAuth);
-
-
   io.on("connection", (socket) => {
     console.log("New socket connected:", socket.id);
-    console.log("Authenticated user:", socket.user._id);
-
-    // Update user's online status when connected
-    User.findByIdAndUpdate(socket.user._id, { isOnline: true }).catch(console.error);
-    socket.broadcast.emit("user-online", { userId: socket.user._id });
-
-    // Join user's personal room for direct notifications
-    socket.join(socket.user._id.toString());
 
     // ============================================
-    // JOIN CHAT ROOM
-    // ============================================
-    socket.on("join-chat", async ({chatId}, callback) => {
-      try {
-        if (!chatId) {
-          return callback?.({ success: false, error: "chatId is required" });
-        }
-
-        // Verify user is part of the chat
-        const chat = await Chat.findById(chatId);
-        if (!chat) {
-          return callback?.({ success: false, error: "Chat not found" });
-        }
-
-        // Check if the authenticated user is part of this chat
-        const userInChat = chat.users
-          ? chat.users.map(user => user.toString()).includes(socket.user._id.toString())
-          : chat.participants && chat.participants.map(p => p.toString()).includes(socket.user._id.toString());
-
-        if (!userInChat) {
-          return callback?.({ success: false, error: "User not authorized to join chat" });
-        }
-
-        socket.join(chatId);
-        console.log(`Socket ${socket.id} joined chat ${chatId}`);
-        callback?.({ success: true, message: "Joined chat successfully" });
-      } catch (err) {
-        console.error("Join chat error:", err);
-        callback?.({ success: false, error: err.message });
-      }
-    });
-
-    // ============================================
-    // LEAVE CHAT ROOM
-    // ============================================
-    socket.on("leave-chat", (chatId, callback) => {
-      try {
-        if (!chatId) {
-          return callback?.({ success: false, error: "chatId is required" });
-        }
-
-        // You could also verify that the user is part of the chat before allowing them to leave
-        socket.leave(chatId);
-        console.log(`Socket ${socket.id} left chat ${chatId}`);
-        callback?.({ success: true, message: "Left chat successfully" });
-      } catch (err) {
-        console.error("Leave chat error:", err);
-        callback?.({ success: false, error: err.message });
-      }
-    });
-
-    // ============================================
-    // SEND MESSAGE - For existing chat rooms
+    // SEND MESSAGE - Direct user-to-user messaging
     // ============================================
     socket.on("sendMessage", async (data, callback) => {
       try {
-        const { chatId, content, messageType, fileUrl, fileName, fileSize, replyTo } = data;
-
-        if (!chatId) {
-          return callback?.({ success: false, error: "chatId is required" });
+        const { recipientId, content, attachments = [], messageType, conversationId, userId } = data;
+        console.log(data);
+        if (!recipientId || !userId) {
+          return callback?.({ success: false, error: "recipientId and userId are required" });
         }
 
-        if (!content && !fileUrl) {
-          return callback?.({ success: false, error: "Content or fileUrl required" });
+        socket.userId = userId; // Set userId from the message data
+        socket.join(userId); // Join a room named by the user ID
+        console.log(userId,"user id");
+        let convId = conversationId;
+
+        // If conversationId is provided, validate that it's a valid ObjectId
+        if (convId) {
+          // Check if convId is a valid ObjectId
+          if (!mongoose.Types.ObjectId.isValid(convId)) {
+            return callback?.({ success: false, error: "Invalid conversation ID format" });
+          }
+
+          // Verify that the user is a participant in this conversation
+          const existingConversation = await Chat.findOne({
+            _id: convId,
+            participants: userId
+          });
+
+          if (!existingConversation) {
+            return callback?.({ success: false, error: "Conversation not found or user not authorized" });
+          }
+        } else {
+          // If no conversation ID is provided, try to find an existing conversation between the users
+          const existingConversation = await Chat.findOne({
+            participants: { $all: [userId, recipientId] },
+            participants: { $size: 2 } // Ensure exactly 2 participants
+          });
+
+          if (existingConversation) {
+            convId = existingConversation._id;
+          } else {
+            // Create a new conversation
+            const newConversation = await Chat.create({
+              participants: [userId, recipientId],
+              isGroup: false
+            });
+            convId = newConversation._id;
+          }
         }
 
-        // Verify user is part of the chat
-        const chat = await Chat.findById(chatId);
-        if (!chat) {
-          return callback?.({ success: false, error: "Chat not found" });
+        if (!content && (!attachments || attachments.length === 0)) {
+          return callback?.({ success: false, error: "Message content or attachments are required" });
         }
 
-        // Check if the authenticated user is part of this chat
-        const userInChat = chat.users
-          ? chat.users.map(user => user.toString()).includes(socket.user._id.toString())
-          : chat.participants && chat.participants.map(p => p.toString()).includes(socket.user._id.toString());
-
-        if (!userInChat) {
-          return callback?.({ success: false, error: "User not authorized for this chat" });
+        // Validate content length
+        if (content && content.length > 10000) { // 10KB limit for content
+          return callback?.({ success: false, error: "Message content too long" });
         }
 
-        // Determine message type if not specified
+        // Validate attachment count
+        if (attachments.length > 10) {
+          return callback?.({ success: false, error: "Too many attachments" });
+        }
+
+        // Determine message type with validation
         let finalType = messageType || "text";
-        if (!messageType && fileUrl) {
-          if (/\.(jpg|jpeg|png|gif|webp)$/i.test(fileUrl)) finalType = "image";
-          else if (/\.(mp4|mov|avi|mkv|webm)$/i.test(fileUrl)) finalType = "video";
-          else if (/\.(mp3|wav|ogg|m4a)$/i.test(fileUrl)) finalType = "audio";
+        const validTypes = ['text', 'image', 'document', 'audio', 'video'];
+
+        if (messageType && !validTypes.includes(messageType)) {
+          return callback?.({ success: false, error: "Invalid message type" });
+        }
+
+        if (!messageType && attachments?.length > 0) {
+          const file = attachments[0].toLowerCase();
+          if (/\.(jpg|jpeg|png|gif|webp)$/i.test(file)) finalType = "image";
+          else if (/\.(mp4|mov|avi|mkv|webm)$/i.test(file)) finalType = "video";
+          else if (/\.(mp3|wav|ogg|m4a)$/i.test(file)) finalType = "audio";
           else finalType = "document";
         }
 
-        // Save message to database using the authenticated user as sender
+        // Save message to database
         const message = await Message.create({
-          sender: socket.user._id,
+          conversation: convId,
+          sender: userId,
+          recipient: recipientId,
           content: content || "",
-          chat: chatId,
+          attachments: Array.isArray(attachments) ? attachments : [],
           messageType: finalType,
-          fileUrl,
-          fileName,
-          fileSize,
-          replyTo,
         });
 
-        // Update chat's last message
-        await Chat.findByIdAndUpdate(chatId, {
-          latestMessage: message._id
+        // Update conversation's last message
+        await Chat.findByIdAndUpdate(convId, {
+          lastMessage: message._id,
+          lastMessageAt: Date.now(),
         });
 
-        // Populate the message before sending
+        // Populate sender info for the message
         const populatedMessage = await Message.findById(message._id)
-          .populate("sender", "firstName lastName email image")
-          .populate("chat", "chatName isGroupChat")
-          .populate("replyTo", "content sender createdAt messageType")
+          .populate("sender", "fullName email image")
           .lean();
 
-        // Broadcast to all users in the chat room (except sender)
-        socket.to(chatId).emit("rnewMesage", populatedMessage);
-        // Also send to sender as confirmation
-        socket.emit("enewMesage", populatedMessage);
+        // Send message to the recipient (using their user ID as room name)
+        socket.to(recipientId).emit("newMessage", populatedMessage);
+        // Also emit to sender so they see their sent message
+        socket.emit("newMessage", populatedMessage);
 
-        console.log(`Message sent to chat ${chatId} by user ${socket.user._id}`);
+        // Send success response to the sender
         callback?.({ success: true, data: populatedMessage });
+        console.log(`Message sent from ${userId} to ${recipientId}`);
       } catch (err) {
         console.error("Send message error:", err);
         callback?.({ success: false, error: err.message || "Internal server error" });
@@ -154,51 +127,31 @@ const socketIO = (io) => {
     // ============================================
     socket.on("markMessageAsRead", async (data, callback) => {
       try {
-        const { messageId } = data;
+        const { messageIds, userId } = data;
 
-        if (!messageId) {
-          return callback?.({ success: false, error: "messageId is required" });
+        if (!messageIds || !Array.isArray(messageIds) || messageIds.length === 0 || !userId) {
+          return callback?.({ success: false, error: "Valid message IDs array and your userId are required" });
         }
 
-        // Find the message
-        const message = await Message.findById(messageId);
-        if (!message) {
-          return callback?.({ success: false, error: "Message not found" });
-        }
+        socket.userId = userId; // Set userId from the message data
+        socket.join(userId); // Join a room named by the user ID
 
-        // Check if user is part of the chat
-        const chat = await Chat.findById(message.chat);
-        if (!chat) {
-          return callback?.({ success: false, error: "Chat not found" });
-        }
-
-        // Check if the authenticated user is part of this chat
-        const userInChat = chat.users
-          ? chat.users.map(user => user.toString()).includes(socket.user._id.toString())
-          : chat.participants && chat.participants.map(p => p.toString()).includes(socket.user._id.toString());
-
-        if (!userInChat) {
-          return callback?.({ success: false, error: "User not authorized to read this message" });
-        }
-
-        // Add user to readBy array if not already there
-        const userIdStr = socket.user._id.toString();
-        if (!message.readBy.includes(userIdStr)) {
-          message.readBy.push(userIdStr);
-          await message.save();
-
-          // Notify sender that message was read
-          if (message.sender.toString() !== userIdStr) {
-            io.to(`user-${message.sender}`).emit('message-status', {
-              messageId: message._id,
-              status: 'read',
-              userId: socket.user._id,
-              timestamp: new Date()
-            });
+        // Update messages as read for this user
+        await Message.updateMany(
+          {
+            _id: { $in: messageIds },
+            recipient: userId // Only mark messages intended for this user as read
+          },
+          {
+            isRead: true,
+            readAt: new Date()
           }
-        }
+        );
 
-        callback?.({ success: true, message: "Message marked as read" });
+        callback?.({ success: true, message: "Messages marked as read" });
+
+        // Optionally notify sender that messages were read
+        // You can emit an event to inform the sender that their messages were read
       } catch (err) {
         console.error("Mark message as read error:", err);
         callback?.({ success: false, error: err.message });
@@ -206,32 +159,58 @@ const socketIO = (io) => {
     });
 
     // ============================================
+    // GET ONLINE USERS
+    // ============================================
+    socket.on("getOnlineUsers", (callback) => {
+      // Get all connected sockets and their user info
+      const onlineUsers = [];
+      for (let [id, socket] of io.sockets.sockets) {
+        if (socket.userId) {
+          onlineUsers.push({
+            userId: socket.userId,
+          });
+        }
+      }
+      callback?.(onlineUsers);
+    });
+
+    // ============================================
     // TYPING INDICATOR
     // ============================================
     socket.on("typing", (data) => {
-      const { chatId } = data;
+      const { recipientId, userId } = data;
 
-      if (chatId) {
-        // Notify others in the chat that this authenticated user is typing
-        socket.to(chatId).emit("user-typing", {
-          userId: socket.user._id,
-          firstName: socket.user.firstName,
-          lastName: socket.user.lastName,
-          isTyping: true
+      if (!userId || !recipientId) {
+        return;
+      }
+
+      socket.userId = userId; // Set userId from the message data
+      socket.join(userId); // Join a room named by the user ID
+
+      if (recipientId && userId) {
+        // Emit typing indicator to recipient only
+        socket.to(recipientId).emit("userTyping", {
+          userId: userId,
+          recipientId,
         });
       }
     });
 
-    socket.on("stop-typing", (data) => {
-      const { chatId } = data;
+    socket.on("stopTyping", (data) => {
+      const { recipientId, userId } = data;
 
-      if (chatId) {
-        // Notify others in the chat that this authenticated user stopped typing
-        socket.to(chatId).emit("user-typing", {
-          userId: socket.user._id,
-          firstName: socket.user.firstName,
-          lastName: socket.user.lastName,
-          isTyping: false
+      if (!userId || !recipientId) {
+        return;
+      }
+
+      socket.userId = userId; // Set userId from the message data
+      socket.join(userId); // Join a room named by the user ID
+
+      if (recipientId && userId) {
+        // Emit stop typing indicator to recipient only
+        socket.to(recipientId).emit("userStopTyping", {
+          userId: userId,
+          recipientId,
         });
       }
     });
@@ -239,16 +218,11 @@ const socketIO = (io) => {
     // ============================================
     // DISCONNECT
     // ============================================
-    socket.on("disconnect", async (reason) => {
-      console.log(`Socket disconnected: ${socket.id} - Reason: ${reason}`);
+    socket.on("disconnect", (reason) => {
+      console.log(`User disconnected: ${socket.userId} - Socket: ${socket.id} - Reason: ${reason}`);
 
-      // Update user's online status when disconnected
-      try {
-        await User.findByIdAndUpdate(socket.user._id, { isOnline: false });
-        socket.broadcast.emit("user-offline", { userId: socket.user._id });
-      } catch (err) {
-        console.error("Error updating user offline status:", err);
-      }
+      // Optionally emit an event to notify other users that this user went offline
+      // This could be useful to update online status in real-time
     });
   });
 };

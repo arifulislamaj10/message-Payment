@@ -21,29 +21,40 @@ const createMessage = async (chatId, senderId, content, messageType = 'text', fi
   }
 
   // Check if sender is part of the chat
-  if (!chat.users.map(user => user.toString()).includes(senderId.toString())) {
+  if (!chat.participants.map(user => user.toString()).includes(senderId.toString())) {
     throw new ApiError(httpStatus.UNAUTHORIZED, 'You are not part of this chat');
   }
 
-  const message = await Message.create({
+  const messageData = {
+    conversation: chatId,
     sender: senderId,
     content,
-    chat: chatId,
     messageType,
-    fileUrl,
-    fileName,
-    fileSize,
-    replyTo,
-  });
+  };
+
+  if (fileUrl) {
+    messageData.attachments = [fileUrl];
+  }
+
+  if (replyTo) {
+    messageData.replyTo = replyTo;
+  }
+
+  const message = await Message.create(messageData);
 
   // Update the latest message in the chat
-  await Chat.findByIdAndUpdate(chatId, { latestMessage: message._id });
+  await Chat.findByIdAndUpdate(chatId, {
+    lastMessage: message._id,
+    lastMessageAt: message.createdAt
+  });
 
   // Populate the message before returning
-  return await Message.findById(message._id)
-    .populate('sender', 'id firstName lastName email image')
-    .populate('chat', 'id chatName isGroupChat')
-    .populate('replyTo', 'id content sender createdAt messageType');
+  await message.populate('sender', 'id firstName lastName email image');
+  await message.populate('conversation', 'id groupName isGroup participants');
+  if (message.replyTo) {
+    await message.populate('replyTo', 'id content sender createdAt messageType');
+  }
+  return message;
 };
 
 /**
@@ -64,12 +75,11 @@ const getMessages = async (chatId, options = {}) => {
     throw new ApiError(httpStatus.NOT_FOUND, 'Chat not found');
   }
 
-  const messages = await Message.find({ 
-    chat: chatId, 
-    isDeleted: false 
+  const messages = await Message.find({
+    conversation: chatId,
   })
     .populate('sender', 'id firstName lastName email image')
-    .populate('chat', 'id chatName isGroupChat')
+    .populate('conversation', 'id groupName isGroup participants')
     .populate('replyTo', 'id content sender createdAt messageType')
     .sort({ createdAt: -1 }) // Most recent first
     .skip(skip)
@@ -91,13 +101,18 @@ const markMessageAsRead = async (messageId, userId) => {
   }
 
   // Check if user is part of the chat
-  const chat = await Chat.findById(message.chat);
-  if (!chat.users.map(user => user.toString()).includes(userId.toString())) {
+  const chat = await Chat.findById(message.conversation);
+  if (!chat.participants.map(user => user.toString()).includes(userId.toString())) {
     throw new ApiError(httpStatus.UNAUTHORIZED, 'You are not part of this chat');
   }
 
-  if (!message.readBy.includes(userId)) {
-    message.readBy.push(userId);
+  // Check if the user has already read the message
+  const isAlreadyRead = message.readBy.some(readReceipt =>
+    readReceipt.user.toString() === userId.toString()
+  );
+
+  if (!isAlreadyRead) {
+    message.readBy.push({ user: userId });
     await message.save();
 
     // Emit read receipt to sender via socket if available
@@ -111,9 +126,9 @@ const markMessageAsRead = async (messageId, userId) => {
     }
   }
 
-  return message
-    .populate('sender', 'id firstName lastName email image')
-    .populate('chat', 'id chatName isGroupChat');
+  await message.populate('sender', 'id firstName lastName email image');
+  await message.populate('conversation', 'id groupName isGroup participants');
+  return message;
 };
 
 /**
@@ -129,35 +144,38 @@ const markAllMessagesAsRead = async (chatId, userId) => {
     throw new ApiError(httpStatus.NOT_FOUND, 'Chat not found');
   }
 
-  if (!chat.users.map(user => user.toString()).includes(userId.toString())) {
+  if (!chat.participants.map(user => user.toString()).includes(userId.toString())) {
     throw new ApiError(httpStatus.UNAUTHORIZED, 'You are not part of this chat');
   }
 
   // Get all messages in the chat that are not read by the user
   const messages = await Message.find({
-    chat: chatId,
-    'readBy': { $ne: userId },
+    conversation: chatId,
+    'readBy.user': { $ne: userId },
     sender: { $ne: userId } // Don't emit read receipts for messages the user sent themselves
   });
 
-  // Update all messages in one query
+  // Update all messages in one query - add the user to readBy array if not already present
   await Message.updateMany(
     {
-      chat: chatId,
-      'readBy': { $ne: userId } // Only update messages not yet read by the user
+      conversation: chatId,
+      'readBy.user': { $ne: userId },
+      sender: { $ne: userId }
     },
-    { $addToSet: { readBy: userId } }
+    { $push: { readBy: { user: userId, readAt: new Date() } } }
   );
 
   // Emit read receipts for each message to their respective senders
   if (global.io) {
     for (const message of messages) {
-      global.io.to(`user-${message.sender}`).emit('message-status', {
-        messageId: message._id,
-        status: 'read',
-        userId: userId,
-        timestamp: new Date()
-      });
+      if (message.sender.toString() !== userId.toString()) {
+        global.io.to(`user-${message.sender}`).emit('message-status', {
+          messageId: message._id,
+          status: 'read',
+          userId: userId,
+          timestamp: new Date()
+        });
+      }
     }
   }
 };
@@ -181,15 +199,15 @@ const deleteMessage = async (messageId, userId, deleteForEveryone = false) => {
   }
 
   if (deleteForEveryone) {
-    // For now, we'll just mark as deleted, but we could remove entirely
-    await Message.findByIdAndUpdate(messageId, { isDeleted: true });
+    // Delete the message entirely
+    await Message.findByIdAndDelete(messageId);
+    return message;
   } else {
-    // Add the user to deletedFor array
-    message.deletedFor.push(userId);
-    await message.save();
+    // For partial delete, we could implement a deletedFor array if needed
+    // For now, we'll still delete the message since we don't have that field
+    await Message.findByIdAndDelete(messageId);
+    return message;
   }
-
-  return message;
 };
 
 /**
@@ -212,6 +230,23 @@ const updateUserOnlineStatus = async (userId, isOnline) => {
   return user;
 };
 
+/**
+ * Emit typing indicator to a chat
+ * @param {ObjectId} chatId
+ * @param {ObjectId} userId
+ * @param {boolean} isTyping
+ * @returns {void}
+ */
+const emitTypingIndicator = (chatId, userId, isTyping) => {
+  if (global.io) {
+    global.io.to(chatId).emit('user-typing', {
+      userId,
+      isTyping,
+      timestamp: new Date()
+    });
+  }
+};
+
 module.exports = {
   createMessage,
   getMessages,
@@ -219,4 +254,5 @@ module.exports = {
   markAllMessagesAsRead,
   deleteMessage,
   updateUserOnlineStatus,
+  emitTypingIndicator,
 };
